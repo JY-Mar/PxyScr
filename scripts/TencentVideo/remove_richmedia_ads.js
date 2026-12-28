@@ -1,9 +1,9 @@
 /*
  * NAME            : remove_richmedia_ads
  * AUTHOR          : JY-Mar
- * REPO            : https://github.com/JY-Mar/PxyCof
+ * REPO            : https://github.com/JY-Mar/PxyScr
  * UPDATER         : JY-Mar
- * UPDATED         : 2026-07-22 10:32:18 +0800
+ * UPDATED         : 2026-12-28 16:45:23 +0800
  * DESC            : 移除富媒体广告
  */
 

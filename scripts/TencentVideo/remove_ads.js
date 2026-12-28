@@ -3,7 +3,7 @@
  * AUTHOR          : JY-Mar
  * REPO            : https://github.com/JY-Mar/PxyScr
  * UPDATER         : JY-Mar
- * UPDATED         : 2026-12-28 17:11:34 +0800
+ * UPDATED         : 2026-12-28 17:26:15 +0800
  * DESC            : 腾讯视频去广告
  */
 
@@ -444,6 +444,7 @@ var INF_DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8
 var INF_CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 var INF_FIXED_LIT = null;
 var INF_FIXED_DIST = null;
+var INF_LAST_POS = 0; // infInflateRaw 成功结束时，deflate 流最后一个字节的下标 + 1
 
 function infBits(r, n) {
   var v = 0, i, b;
@@ -589,6 +590,7 @@ function infInflateRaw(data, start, end) {
     }
   }
   if (r.err) return null;
+  INF_LAST_POS = r.pos;
   return out;
 }
 
@@ -778,6 +780,81 @@ function rewriteAdConfig(text) {
   return work;
 }
 
+/**
+ * 真机 iacc 响应的「thumb 容器」形态：
+ *   [0]        0x13 魔数
+ *   [1..4]     4 字节大端：整个响应体长度（含 0x13 在内的总字节数；抓包文件偶有 ±1 字节误差，按原值 + 增量修正）
+ *   [87..88]   2 字节大端：gzip 流的解压后长度
+ *   [89..]     gzip 流（标准 10 字节头 + deflate + 8 字节尾部），解压后是 51 字节前缀 + {"appConfig":...}
+ * 解压 → 等长改写 JSON → 用 stored 块重新打包 gzip → 修正 [1..4] 总长度。失败返回 null（原样放行）。
+ */
+function rewriteIaccThumbGzip(bytes) {
+  var len = bytes.length;
+  if (len < 110 || (bytes[0] & 0xff) !== 0x13) return null;
+  if (indexOfBytes(bytes, [0x1f, 0x8b, 0x08], 0) !== 89) return null;
+  if ((bytes[92] & 0xff) !== 0) return null; // 仅处理无 FEXTRA/FNAME 等附加头的标准 gzip
+  var arr = infInflateRaw(bytes, 89 + 10, len);
+  if (!arr || !arr.length) return null;
+  var plainLen = arr.length;
+  var plain = new Uint8Array(plainLen);
+  var i;
+  for (i = 0; i < plainLen; i++) plain[i] = arr[i] & 0xff;
+
+  // 外层 [87..88] 记录解压后长度，核对一致才继续
+  if (((bytes[87] & 0xff) << 8 | (bytes[88] & 0xff)) !== plainLen) return null;
+
+  var start = indexOfBytes(plain, asciiBytes('{"appConfig"'), 0);
+  if (start < 0) return null;
+  var end = findJsonObjectEnd(plain, start);
+  if (end < 0) return null;
+  var jsonLen = end - start;
+  var jsonBytes = [];
+  for (i = start; i < end; i++) jsonBytes.push(plain[i] & 0xff);
+  var text = utf8Decode(jsonBytes);
+  if (text.length !== jsonBytes.length) {
+    var recheck = utf8EncodeToArray(text);
+    if (recheck.length !== jsonBytes.length) return null;
+  }
+  var newText = rewriteAdConfig(text);
+  if (newText === null || newText === text) return null;
+  var newJsonBytes = utf8EncodeToArray(newText);
+  if (newJsonBytes.length !== jsonLen) return null;
+
+  // 新明文（等长）
+  var newPlain = new Uint8Array(plainLen);
+  var p = 0;
+  for (i = 0; i < start; i++) newPlain[p++] = plain[i] & 0xff;
+  for (i = 0; i < newJsonBytes.length; i++) newPlain[p++] = newJsonBytes[i];
+  for (i = end; i < plainLen; i++) newPlain[p++] = plain[i] & 0xff;
+
+  var newGz = gzipStoredBytes(newPlain);
+  var oldGzEnd = INF_LAST_POS + 8;
+  if (oldGzEnd < 89 + 18 || oldGzEnd > len) return null;
+  // 核对 gzip 尾部 ISIZE（小端）与解压长度一致，确认边界没算错
+  var isize = ((bytes[oldGzEnd - 4] & 0xff)) + ((bytes[oldGzEnd - 3] & 0xff) << 8) + ((bytes[oldGzEnd - 2] & 0xff) << 16) + ((bytes[oldGzEnd - 1] & 0xff) * 16777216);
+  if (isize !== plainLen) return null;
+
+  var tailLen = len - oldGzEnd;
+  var newLen = 89 + newGz.length + tailLen;
+  var out = new Uint8Array(newLen);
+  p = 0;
+  for (i = 0; i < 89; i++) out[p++] = bytes[i] & 0xff;
+  for (i = 0; i < newGz.length; i++) out[p++] = newGz[i] & 0xff;
+  for (i = oldGzEnd; i < len; i++) out[p++] = bytes[i] & 0xff;
+
+  // 修正 [1..4] 的总长度字段（原值 + 长度增量，兼容抓包体与原值的 ±1 偏差）
+  var origField = (bytes[1] & 0xff) * 16777216 + (bytes[2] & 0xff) * 65536 + (bytes[3] & 0xff) * 256 + (bytes[4] & 0xff);
+  var newField = origField + (newLen - len);
+  if (newField < 0 || newField > 0xffffffff) return null;
+  out[1] = (newField >>> 24) & 0xff;
+  out[2] = (newField >>> 16) & 0xff;
+  out[3] = (newField >>> 8) & 0xff;
+  out[4] = newField & 0xff;
+
+  log('iacc 广告配置已改写(容器内嵌 gzip)：关闭开屏/挂件/缓存信息流广告（JSON ' + jsonLen + ' 字节等长，响应 ' + len + ' -> ' + newLen + ' 字节）');
+  return out;
+}
+
 function handleIacc(body) {
   // 需要拿到二进制 Body（插件中已配置 binary_body_mode=true），否则前缀/后缀里的非 UTF-8 字节无法原样回写
   var bytes = bodyToBytes(body);
@@ -798,7 +875,11 @@ function handleIacc(body) {
   var marker = asciiBytes('{"appConfig"');
   var start = indexOfBytes(bytes, marker, 0);
   if (start < 0) {
-    log('iacc 响应未含 appConfig 标记，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
+    // 真机 iacc 响应是「0x13 开头的二进制容器 + 嵌入的 gzip 流（解压后里面才是带 JSON 的包装）」，
+    // 这种情况下明文搜索找不到标记，需要先定位并解开内嵌 gzip，改完再重新打包并修正外层长度字段。
+    var thumbOut = rewriteIaccThumbGzip(bytes);
+    if (thumbOut) return finish({ body: thumbOut });
+    log('iacc 响应未含 appConfig 标记（也未识别到内嵌 gzip 配置），放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
     return finish(); // 不是广告配置响应（iacc 还承载其他 protobuf 接口），原样放行
   }
 
@@ -1126,6 +1207,55 @@ function transformIVideoBytes(b) {
   return out;
 }
 
+/** 统计响应体里出现的全部 Any 类型名（用于诊断：看清每个 i.video 接口到底带了哪些 protobuf 消息）。 */
+function ivAnyTypeSummary(bytes) {
+  var needle = asciiBytes(IV_TYPE_PREFIX);
+  var from = 0, idx, p, s, ch, len = bytes.length;
+  var counts = {}, order = [], total = 0, name;
+  while ((idx = indexOfBytes(bytes, needle, from)) >= 0) {
+    p = idx + needle.length;
+    s = '';
+    while (p < len && s.length < 64) {
+      ch = bytes[p] & 0xff;
+      if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch === 95 || ch === 46) {
+        s += String.fromCharCode(ch);
+        p++;
+      } else {
+        break;
+      }
+    }
+    name = s.split('.')[0];
+    if (name) {
+      if (!counts[name]) { counts[name] = 0; order.push(name); }
+      counts[name]++;
+      total++;
+    }
+    from = idx + needle.length;
+  }
+  if (!total) return '(无)';
+  var parts = [];
+  for (var i = 0; i < order.length && i < 24; i++) {
+    parts.push(order[i] + '×' + counts[order[i]]);
+  }
+  if (order.length > 24) parts.push('…共' + order.length + '种/' + total + '个');
+  return parts.join(',');
+}
+
+/** 读取请求头 serviceTag（i.video 用它区分具体业务接口，如 channel$100101 / home_recommend$0）。 */
+function ivServiceTag() {
+  try {
+    var h = (typeof $request !== 'undefined' && $request && $request.headers) || null;
+    if (h) {
+      for (var k in h) {
+        if (Object.prototype.hasOwnProperty.call(h, k) && String(k).toLowerCase() === 'servicetag') {
+          return String(h[k]);
+        }
+      }
+    }
+  } catch (e) {}
+  return '-';
+}
+
 function handleIVideo(body) {
   var bytes = bodyToBytes(body);
   if (!bytes) {
@@ -1149,17 +1279,17 @@ function handleIVideo(body) {
     wasGzip = true;
   }
   if (!hasIvAdType(bytes)) {
-    log('i.video 响应无广告 Any，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8) + (wasGzip ? ' (原为 gzip)' : ''));
+    log('i.video 响应无广告 Any，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8) + ' tag=' + ivServiceTag() + ' Any=' + ivAnyTypeSummary(bytes) + (wasGzip ? ' (原为 gzip)' : ''));
     return finish();
   }
 
   var newBytes = transformIVideoBytes(bytes);
   if (!newBytes) {
-    log('i.video 含广告 Any 但未改写（封装/解析未对齐），放行 len=' + bytes.length + ' head=' + hexHead(bytes, 12));
+    log('i.video 含广告 Any 但未改写（封装/解析未对齐），放行 len=' + bytes.length + ' head=' + hexHead(bytes, 12) + ' tag=' + ivServiceTag() + ' Any=' + ivAnyTypeSummary(bytes));
     return finish();
   }
   var outBody = wasGzip ? gzipStoredBytes(newBytes) : newBytes;
-  log('i.video 页面广告已清理：' + bytes.length + ' -> ' + newBytes.length + ' 字节' + (wasGzip ? '（输入为 gzip，输出已重新打包 gzip ' + outBody.length + ' 字节）' : ''));
+  log('i.video 页面广告已清理：' + bytes.length + ' -> ' + newBytes.length + ' 字节' + (wasGzip ? '（输入为 gzip，输出已重新打包 gzip ' + outBody.length + ' 字节）' : '') + ' tag=' + ivServiceTag() + ' 清理后 Any=' + ivAnyTypeSummary(newBytes));
   return finish({ body: outBody });
 }
 
@@ -1171,11 +1301,11 @@ function handleIVideo(body) {
   try {
     // Generic 自检入口：在 Loon「配置 → 脚本」里手动运行「腾讯视频去广告·加载自检」即可验证脚本是否真的被加载
     if (typeof $argument === 'string' && $argument === 'selftest') {
-      log('自检成功：tencent_video_adblock.js(2026-12-28b) 已被 Loon 正常加载并执行');
+      log('自检成功：tencent_video_adblock.js(2026-12-28c) 已被 Loon 正常加载并执行');
       try {
-        $notification.post('腾讯视频去广告', '脚本已加载 · 版本 12-28b', '自检成功：插件与脚本配置正常');
+        $notification.post('腾讯视频去广告', '脚本已加载 · 版本 12-28c', '自检成功：插件与脚本配置正常');
       } catch (e1) {}
-      return finish({ title: '腾讯视频去广告', content: '脚本已加载，自检成功（版本 12-28b）' });
+      return finish({ title: '腾讯视频去广告', content: '脚本已加载，自检成功（版本 12-28c）' });
     }
 
     var url = '';

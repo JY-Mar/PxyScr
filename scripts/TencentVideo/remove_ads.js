@@ -3,7 +3,7 @@
  * AUTHOR          : JY-Mar
  * REPO            : https://github.com/JY-Mar/PxyScr
  * UPDATER         : JY-Mar
- * UPDATED         : 2026-12-28 17:26:15 +0800
+ * UPDATED         : 2026-12-28 17:40:46 +0800
  * DESC            : 腾讯视频去广告
  */
 
@@ -344,6 +344,9 @@ function handleVinfo(body) {
     log('getvinfo 清理广告字段 ' + changed + ' 处');
     return finish({ body: JSON.stringify(root) });
   }
+  // 诊断：播放链路里 vv.video.qq.com/diffvmind 等 JSON 响应会走到这里；打印前 140 字符便于确认它是否带广告结构
+  var preview = text.replace(/[\u0000-\u001f]+/g, ' ').substring(0, 140);
+  log('svv/vv JSON 未含广告字段，放行 len=' + text.length + ' preview=' + preview);
   return finish();
 }
 

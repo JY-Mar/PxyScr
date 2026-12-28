@@ -944,6 +944,17 @@ function bytesToAscii(bytes, start, end) {
 }
 
 /**
+ * 判断 Any 的 type 名是否属于「广告展示项」：
+ * 已知 9 类白名单 + 兜底匹配任意 AdXxx / InnerAdXxx（覆盖后续新增的暂停广告、详情页广告、个人中心广告等类型）。
+ * 注意排除 AdResponseInfo：它是广告曝光上报/追踪参数集合，不是展示卡片；强行删掉可能影响正常响应校验。
+ */
+function isIvAdTypeName(name) {
+  if (!name || name === 'AdResponseInfo') return false;
+  if (Object.prototype.hasOwnProperty.call(IV_AD_TYPES, name)) return true;
+  return /Ad[A-Z]/.test(name) || name.indexOf('InnerAd') === 0;
+}
+
+/**
  * 快速预判：响应体里是否出现任一广告 Any 的 type_url。
  * 不命中（绝大多数 i.video 接口）直接放行，不进入 protobuf 解析。
  */
@@ -963,7 +974,7 @@ function hasIvAdType(bytes) {
       }
     }
     name = s.split('.').pop();
-    if (Object.prototype.hasOwnProperty.call(IV_AD_TYPES, name)) return true;
+    if (isIvAdTypeName(name)) return true;
     from = idx + needle.length;
   }
   return false;
@@ -1056,7 +1067,7 @@ function ivCollectAdAnys(node, out, depth, b) {
       full = bytesToAscii(b, f0.ds, f0.de);
       if (full.indexOf(IV_TYPE_PREFIX) === 0 && full.length > IV_TYPE_PREFIX.length) {
         name = full.substring(IV_TYPE_PREFIX.length).split('.')[0];
-        if (Object.prototype.hasOwnProperty.call(IV_AD_TYPES, name)) out.push(node);
+        if (isIvAdTypeName(name)) out.push(node);
       }
     }
   }
@@ -1304,11 +1315,11 @@ function handleIVideo(body) {
   try {
     // Generic 自检入口：在 Loon「配置 → 脚本」里手动运行「腾讯视频去广告·加载自检」即可验证脚本是否真的被加载
     if (typeof $argument === 'string' && $argument === 'selftest') {
-      log('自检成功：tencent_video_adblock.js(2026-12-28c) 已被 Loon 正常加载并执行');
+      log('自检成功：tencent_video_adblock.js(2026-12-28f) 已被 Loon 正常加载并执行');
       try {
-        $notification.post('腾讯视频去广告', '脚本已加载 · 版本 12-28c', '自检成功：插件与脚本配置正常');
+        $notification.post('腾讯视频去广告', '脚本已加载 · 版本 12-28f', '自检成功：插件与脚本配置正常');
       } catch (e1) {}
-      return finish({ title: '腾讯视频去广告', content: '脚本已加载，自检成功（版本 12-28c）' });
+      return finish({ title: '腾讯视频去广告', content: '脚本已加载，自检成功（版本 12-28f）' });
     }
 
     var url = '';

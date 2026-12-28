@@ -3,7 +3,7 @@
  * AUTHOR          : JY-Mar
  * REPO            : https://github.com/JY-Mar/PxyScr
  * UPDATER         : JY-Mar
- * UPDATED         : 2026-12-28 16:59:51 +0800
+ * UPDATED         : 2026-12-28 17:11:34 +0800
  * DESC            : 腾讯视频去广告
  */
 
@@ -432,6 +432,240 @@ function hexHead(bytes, n) {
   return s;
 }
 
+/* ------------------------------------------------------------------ */
+/* 纯 JS gzip 解压 / 打包：兜底个别运行时在 binary_body_mode 下直接给压缩体 */
+/* （Loon 3.5.1(983) 没有 $utils.ungzip / $utils.gzip，这两个函数不依赖它们） */
+/* ------------------------------------------------------------------ */
+
+var INF_LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+var INF_LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+var INF_DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+var INF_DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+var INF_CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+var INF_FIXED_LIT = null;
+var INF_FIXED_DIST = null;
+
+function infBits(r, n) {
+  var v = 0, i, b;
+  for (i = 0; i < n; i++) {
+    if (r.bitcnt === 0) {
+      if (r.pos >= r.end) { r.err = true; return 0; }
+      r.bitbuf = r.data[r.pos++] & 0xff;
+      r.bitcnt = 8;
+    }
+    b = r.bitbuf & 1;
+    r.bitbuf >>= 1;
+    r.bitcnt--;
+    v |= b << i;
+  }
+  return v;
+}
+
+function infBuildHuff(lengths, count) {
+  var counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  var offs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  var symbols = new Array(count);
+  var i, off = 0;
+  for (i = 0; i < count; i++) counts[lengths[i]]++;
+  counts[0] = 0;
+  for (i = 1; i < 16; i++) { offs[i] = off; off += counts[i]; }
+  for (i = 0; i < count; i++) if (lengths[i]) symbols[offs[lengths[i]]++] = i;
+  return { counts: counts, symbols: symbols };
+}
+
+function infDecodeSym(r, h) {
+  var code = 0, first = 0, index = 0, len, cnt, b;
+  for (len = 1; len <= 15; len++) {
+    if (r.bitcnt === 0) {
+      if (r.pos >= r.end) { r.err = true; return -1; }
+      r.bitbuf = r.data[r.pos++] & 0xff;
+      r.bitcnt = 8;
+    }
+    b = r.bitbuf & 1;
+    r.bitbuf >>= 1;
+    r.bitcnt--;
+    code |= b;
+    cnt = h.counts[len];
+    if (code - cnt < first) return h.symbols[index + (code - first)];
+    index += cnt;
+    first += cnt;
+    first <<= 1;
+    code <<= 1;
+  }
+  r.err = true;
+  return -1;
+}
+
+function infEnsureFixed() {
+  if (INF_FIXED_LIT) return;
+  var i, litLens = new Array(288), distLens = new Array(30);
+  for (i = 0; i < 144; i++) litLens[i] = 8;
+  for (i = 144; i < 256; i++) litLens[i] = 9;
+  for (i = 256; i < 280; i++) litLens[i] = 7;
+  for (i = 280; i < 288; i++) litLens[i] = 8;
+  for (i = 0; i < 30; i++) distLens[i] = 5;
+  INF_FIXED_LIT = infBuildHuff(litLens, 288);
+  INF_FIXED_DIST = infBuildHuff(distLens, 30);
+}
+
+function infInflateRaw(data, start, end) {
+  var r = { data: data, pos: start, end: end, bitbuf: 0, bitcnt: 0, err: false };
+  var out = [];
+  var bfinal = 0, btype, i, litH, distH, sym, li, length, dcode, dist, src, hlit, hdist, hclen, clH, all, idx, c, prev, rep;
+  infEnsureFixed();
+  while (bfinal === 0 && !r.err) {
+    bfinal = infBits(r, 1);
+    btype = infBits(r, 2);
+    if (btype === 0) {
+      r.bitbuf = 0;
+      r.bitcnt = 0;
+      if (r.pos + 4 > r.end) { r.err = true; break; }
+      var len = data[r.pos] | (data[r.pos + 1] << 8);
+      var nlen = data[r.pos + 2] | (data[r.pos + 3] << 8);
+      r.pos += 4;
+      if ((len ^ 0xffff) !== nlen || r.pos + len > r.end) { r.err = true; break; }
+      for (i = 0; i < len; i++) out.push(data[r.pos++] & 0xff);
+    } else if (btype === 1 || btype === 2) {
+      if (btype === 1) {
+        litH = INF_FIXED_LIT;
+        distH = INF_FIXED_DIST;
+      } else {
+        hlit = infBits(r, 5) + 257;
+        hdist = infBits(r, 5) + 1;
+        hclen = infBits(r, 4) + 4;
+        if (r.err || hlit > 286 || hdist > 30) { r.err = true; break; }
+        var clLens = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (i = 0; i < hclen; i++) clLens[INF_CL_ORDER[i]] = infBits(r, 3);
+        clH = infBuildHuff(clLens, 19);
+        all = new Array(hlit + hdist);
+        idx = 0;
+        while (idx < all.length && !r.err) {
+          c = infDecodeSym(r, clH);
+          if (c < 0) break;
+          if (c < 16) {
+            all[idx++] = c;
+          } else if (c === 16) {
+            if (idx === 0) { r.err = true; break; }
+            prev = all[idx - 1];
+            rep = 3 + infBits(r, 2);
+            while (rep-- > 0 && idx < all.length) all[idx++] = prev;
+          } else if (c === 17) {
+            rep = 3 + infBits(r, 3);
+            while (rep-- > 0 && idx < all.length) all[idx++] = 0;
+          } else if (c === 18) {
+            rep = 11 + infBits(r, 7);
+            while (rep-- > 0 && idx < all.length) all[idx++] = 0;
+          } else {
+            r.err = true;
+            break;
+          }
+        }
+        if (r.err || idx !== all.length) { r.err = true; break; }
+        litH = infBuildHuff(all.slice(0, hlit), hlit);
+        distH = infBuildHuff(all.slice(hlit), hdist);
+      }
+      while (!r.err) {
+        sym = infDecodeSym(r, litH);
+        if (sym < 0) break;
+        if (sym < 256) {
+          out.push(sym);
+        } else if (sym === 256) {
+          break;
+        } else {
+          li = sym - 257;
+          if (li >= 29) { r.err = true; break; }
+          length = INF_LEN_BASE[li] + infBits(r, INF_LEN_EXTRA[li]);
+          dcode = infDecodeSym(r, distH);
+          if (dcode < 0 || dcode >= 30) { r.err = true; break; }
+          dist = INF_DIST_BASE[dcode] + infBits(r, INF_DIST_EXTRA[dcode]);
+          if (dist > out.length) { r.err = true; break; }
+          src = out.length - dist;
+          for (i = 0; i < length; i++) out.push(out[src + i]);
+        }
+      }
+    } else {
+      r.err = true;
+      break;
+    }
+  }
+  if (r.err) return null;
+  return out;
+}
+
+/**
+ * 解开 gzip（用于兜底 binary_body_mode 直接给压缩体的运行时）；失败返回 null。
+ */
+function gunzipBytes(bytes) {
+  var len = bytes.length, p = 10, flg, xl, i;
+  if (len < 18) return null;
+  if ((bytes[0] & 0xff) !== 0x1f || (bytes[1] & 0xff) !== 0x8b || (bytes[2] & 0xff) !== 0x08) return null;
+  flg = bytes[3] & 0xff;
+  if (flg & 0x04) {
+    if (p + 2 > len) return null;
+    xl = (bytes[p] & 0xff) | ((bytes[p + 1] & 0xff) << 8);
+    p += 2 + xl;
+  }
+  if (flg & 0x08) { while (p < len && (bytes[p] & 0xff) !== 0) p++; p++; }
+  if (flg & 0x10) { while (p < len && (bytes[p] & 0xff) !== 0) p++; p++; }
+  if (flg & 0x02) p += 2;
+  if (p >= len) return null;
+  var arr = infInflateRaw(bytes, p, len);
+  if (!arr || !arr.length) return null;
+  var out = new Uint8Array(arr.length);
+  for (i = 0; i < arr.length; i++) out[i] = arr[i] & 0xff;
+  return out;
+}
+
+var CRC32_TABLE = null;
+
+function crc32Bytes(bytes) {
+  var n, k, c, i;
+  if (!CRC32_TABLE) {
+    CRC32_TABLE = new Array(256);
+    for (n = 0; n < 256; n++) {
+      c = n;
+      for (k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      CRC32_TABLE[n] = c >>> 0;
+    }
+  }
+  var crc = 0xffffffff;
+  for (i = 0; i < bytes.length; i++) crc = (CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * 用「stored（不压缩）DEFLATE 块」把数据包成合法 gzip，体积只多约 5 字节/64KB。
+ */
+function gzipStoredBytes(bytes) {
+  var blocks = Math.max(1, Math.ceil(bytes.length / 65535));
+  var out = new Uint8Array(10 + bytes.length + blocks * 5 + 8);
+  var p = 0, i, b, off = 0, chunk, crc, l;
+  out[p++] = 0x1f; out[p++] = 0x8b; out[p++] = 0x08; out[p++] = 0;
+  out[p++] = 0; out[p++] = 0; out[p++] = 0; out[p++] = 0;
+  out[p++] = 0; out[p++] = 3;
+  for (b = 0; b < blocks; b++) {
+    chunk = Math.min(65535, bytes.length - off);
+    out[p++] = (b === blocks - 1) ? 1 : 0;
+    out[p++] = chunk & 0xff;
+    out[p++] = (chunk >> 8) & 0xff;
+    out[p++] = (~chunk) & 0xff;
+    out[p++] = ((~chunk) >> 8) & 0xff;
+    for (i = 0; i < chunk; i++) out[p++] = bytes[off + i] & 0xff;
+    off += chunk;
+  }
+  crc = crc32Bytes(bytes);
+  out[p++] = crc & 0xff;
+  out[p++] = (crc >>> 8) & 0xff;
+  out[p++] = (crc >>> 16) & 0xff;
+  out[p++] = (crc >>> 24) & 0xff;
+  l = bytes.length;
+  out[p++] = l & 0xff;
+  out[p++] = (l >>> 8) & 0xff;
+  out[p++] = (l >>> 16) & 0xff;
+  out[p++] = (l >>> 24) & 0xff;
+  return out;
+}
+
 function indexOfBytes(haystack, needle, from) {
   var nlen = needle.length;
   var limit = haystack.length - nlen;
@@ -551,6 +785,16 @@ function handleIacc(body) {
     log('iacc 响应不是二进制 Body（实际类型 ' + (typeof body) + '），请确认插件已设置 binary_body_mode=true');
     return finish();
   }
+  var wasGzip = false;
+  if (bytes.length > 3 && (bytes[0] & 0xff) === 0x1f && (bytes[1] & 0xff) === 0x8b && (bytes[2] & 0xff) === 0x08) {
+    var plain = gunzipBytes(bytes);
+    if (!plain) {
+      log('iacc 响应为 gzip 压缩体且脚本内解压失败，放行 len=' + bytes.length);
+      return finish();
+    }
+    bytes = plain;
+    wasGzip = true;
+  }
   var marker = asciiBytes('{"appConfig"');
   var start = indexOfBytes(bytes, marker, 0);
   if (start < 0) {
@@ -587,8 +831,8 @@ function handleIacc(body) {
   for (i = 0; i < newJsonBytes.length; i++) out[p++] = newJsonBytes[i];
   for (i = end; i < bytes.length; i++) out[p++] = bytes[i] & 0xff;
 
-  log('iacc 广告配置已改写：关闭开屏/挂件/缓存信息流广告（JSON ' + jsonLen + ' 字节，等长）');
-  return finish({ body: out });
+  log('iacc 广告配置已改写：关闭开屏/挂件/缓存信息流广告（JSON ' + jsonLen + ' 字节，等长' + (wasGzip ? '，输出已重新打包 gzip' : '') + '）');
+  return finish({ body: wasGzip ? gzipStoredBytes(out) : out });
 }
 
 /* ------------------------------------------------------------------ */
@@ -892,13 +1136,20 @@ function handleIVideo(body) {
     log('i.video 响应过短，放行 len=' + bytes.length);
     return finish();
   }
-  // 仍为 gzip（运行时未解压）时无法处理，直接放行
+  // 兜底：个别运行时 binary_body_mode 下仍给 gzip 压缩体，这里先脚本内解压，改完再包回 gzip
+  var wasGzip = false;
   if ((bytes[0] & 0xff) === 0x1f && (bytes[1] & 0xff) === 0x8b && (bytes[2] & 0xff) === 0x08) {
-    log('i.video 响应仍为 gzip 压缩体，跳过 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
-    return finish();
+    var plain = gunzipBytes(bytes);
+    if (!plain) {
+      log('i.video 响应为 gzip 压缩体且脚本内解压失败，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
+      return finish();
+    }
+    log('i.video 响应为 gzip 压缩体，已脚本内解压 ' + bytes.length + ' -> ' + plain.length);
+    bytes = plain;
+    wasGzip = true;
   }
   if (!hasIvAdType(bytes)) {
-    log('i.video 响应无广告 Any，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
+    log('i.video 响应无广告 Any，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8) + (wasGzip ? ' (原为 gzip)' : ''));
     return finish();
   }
 
@@ -907,8 +1158,9 @@ function handleIVideo(body) {
     log('i.video 含广告 Any 但未改写（封装/解析未对齐），放行 len=' + bytes.length + ' head=' + hexHead(bytes, 12));
     return finish();
   }
-  log('i.video 页面广告已清理：' + bytes.length + ' -> ' + newBytes.length + ' 字节');
-  return finish({ body: newBytes });
+  var outBody = wasGzip ? gzipStoredBytes(newBytes) : newBytes;
+  log('i.video 页面广告已清理：' + bytes.length + ' -> ' + newBytes.length + ' 字节' + (wasGzip ? '（输入为 gzip，输出已重新打包 gzip ' + outBody.length + ' 字节）' : ''));
+  return finish({ body: outBody });
 }
 
 /* ------------------------------------------------------------------ */
@@ -917,6 +1169,15 @@ function handleIVideo(body) {
 
 (function main() {
   try {
+    // Generic 自检入口：在 Loon「配置 → 脚本」里手动运行「腾讯视频去广告·加载自检」即可验证脚本是否真的被加载
+    if (typeof $argument === 'string' && $argument === 'selftest') {
+      log('自检成功：tencent_video_adblock.js(2026-12-28b) 已被 Loon 正常加载并执行');
+      try {
+        $notification.post('腾讯视频去广告', '脚本已加载 · 版本 12-28b', '自检成功：插件与脚本配置正常');
+      } catch (e1) {}
+      return finish({ title: '腾讯视频去广告', content: '脚本已加载，自检成功（版本 12-28b）' });
+    }
+
     var url = '';
     if (typeof $request !== 'undefined' && $request && $request.url) {
       url = String($request.url);
@@ -941,9 +1202,27 @@ function handleIVideo(body) {
     if (/^https?:\/\/(svv|vv)\.video\.qq\.com\//i.test(url)) {
       // svv 走 JSON；vv.video.qq.com/getvinfo 返回 XML，按首个非空白字符分流
       var text = bodyToText(body);
-      if (text === null) return finish();
-      if (text.replace(/^\s+/, '').charAt(0) === '<') return handleVinfoXml(text);
-      return handleVinfo(text);
+      if (text === null) {
+        log('svv/vv 响应转文本失败');
+        return finish();
+      }
+      var headChar = text.replace(/^\s+/, '').charAt(0);
+      if (headChar !== '{' && headChar !== '<') {
+        // 兜底：运行时直接给了 gzip 压缩体
+        var rawBytes = bodyToBytes(body);
+        if (rawBytes && rawBytes.length > 3 && (rawBytes[0] & 0xff) === 0x1f && (rawBytes[1] & 0xff) === 0x8b) {
+          var plainGz = gunzipBytes(rawBytes);
+          if (plainGz) {
+            log('svv/vv 响应为 gzip 压缩体，已脚本内解压 ' + rawBytes.length + ' -> ' + plainGz.length);
+            text = utf8Decode(plainGz);
+            headChar = text.replace(/^\s+/, '').charAt(0);
+          }
+        }
+      }
+      if (headChar === '<') return handleVinfoXml(text);
+      if (headChar === '{') return handleVinfo(text);
+      log('svv/vv 响应格式未知，放行 head=' + text.substring(0, 20));
+      return finish();
     }
     return finish();
   } catch (err) {

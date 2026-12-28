@@ -3,14 +3,14 @@
  * AUTHOR          : JY-Mar
  * REPO            : https://github.com/JY-Mar/PxyScr
  * UPDATER         : JY-Mar
- * UPDATED         : 2026-12-28 15:35:23 +0800
+ * UPDATED         : 2026-12-28 16:59:51 +0800
  * DESC            : 腾讯视频去广告
  */
 
 /**
  * 腾讯视频 iOS 去广告 · Loon 响应脚本
  *
- * 适配接口（均由 2026-12-26 ProxyPin 抓包确认）：
+ * 适配接口：
  *
  * 1) https://svv.video.qq.com/batchvinfo  （POST，批量取视频信息，JSON）
  *    https://svv.video.qq.com/getvinfo    （单条视频信息，JSON）
@@ -399,6 +399,39 @@ function asciiBytes(str) {
   return out;
 }
 
+/**
+ * 把 $response.body（ArrayBuffer / Uint8Array / 普通数组 / 单字节字符串）统一成 Uint8Array。
+ * 兼容个别运行时在 binary_body_mode 下仍给字符串的情况（仅当每个字符 <= 0xFF 时可无损还原）。
+ */
+function bodyToBytes(body) {
+  var out, i, c;
+  if (typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (typeof body === 'string') {
+    out = new Uint8Array(body.length);
+    for (i = 0; i < body.length; i++) {
+      c = body.charCodeAt(i);
+      if (c > 255) return null;
+      out[i] = c;
+    }
+    return out;
+  }
+  if (body && typeof body.length === 'number') {
+    out = new Uint8Array(body.length);
+    for (i = 0; i < body.length; i++) out[i] = body[i] & 0xff;
+    return out;
+  }
+  return null;
+}
+
+function hexHead(bytes, n) {
+  var s = '', i, v;
+  for (i = 0; i < bytes.length && i < n; i++) {
+    v = bytes[i] & 0xff;
+    s += (v < 16 ? '0' : '') + v.toString(16);
+  }
+  return s;
+}
+
 function indexOfBytes(haystack, needle, from) {
   var nlen = needle.length;
   var limit = haystack.length - nlen;
@@ -512,18 +545,18 @@ function rewriteAdConfig(text) {
 }
 
 function handleIacc(body) {
-  // 必须拿到二进制 Body（插件中已配置 binary-body-mode=true），否则前缀/后缀里的非 UTF-8 字节无法原样回写
-  var bytes = body;
-  if (typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) {
-    bytes = new Uint8Array(body);
-  }
-  if (!bytes || typeof bytes === 'string' || typeof bytes.length !== 'number') {
-    log('iacc 响应不是二进制 Body，请确认插件已设置 binary-body-mode=true');
+  // 需要拿到二进制 Body（插件中已配置 binary_body_mode=true），否则前缀/后缀里的非 UTF-8 字节无法原样回写
+  var bytes = bodyToBytes(body);
+  if (!bytes) {
+    log('iacc 响应不是二进制 Body（实际类型 ' + (typeof body) + '），请确认插件已设置 binary_body_mode=true');
     return finish();
   }
   var marker = asciiBytes('{"appConfig"');
   var start = indexOfBytes(bytes, marker, 0);
-  if (start < 0) return finish(); // 不是广告配置响应（iacc 还承载其他 protobuf 接口），原样放行
+  if (start < 0) {
+    log('iacc 响应未含 appConfig 标记，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
+    return finish(); // 不是广告配置响应（iacc 还承载其他 protobuf 接口），原样放行
+  }
 
   var end = findJsonObjectEnd(bytes, start);
   if (end < 0) return finish();
@@ -850,29 +883,30 @@ function transformIVideoBytes(b) {
 }
 
 function handleIVideo(body) {
-  var bytes = body;
-  if (typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) {
-    bytes = new Uint8Array(body);
-  }
-  if (!bytes || typeof bytes === 'string' || typeof bytes.length !== 'number') {
-    log('i.video 响应不是二进制 Body，请确认插件已设置 binary_body_mode=true');
+  var bytes = bodyToBytes(body);
+  if (!bytes) {
+    log('i.video 响应不是二进制 Body（实际类型 ' + (typeof body) + '），请确认插件已设置 binary_body_mode=true');
     return finish();
   }
-  if (!(bytes instanceof Uint8Array)) {
-    var copy = new Uint8Array(bytes.length);
-    for (var i = 0; i < bytes.length; i++) copy[i] = bytes[i] & 0xff;
-    bytes = copy;
+  if (bytes.length < 24) {
+    log('i.video 响应过短，放行 len=' + bytes.length);
+    return finish();
   }
-  if (bytes.length < 24) return finish();
   // 仍为 gzip（运行时未解压）时无法处理，直接放行
   if ((bytes[0] & 0xff) === 0x1f && (bytes[1] & 0xff) === 0x8b && (bytes[2] & 0xff) === 0x08) {
-    log('i.video 响应仍为 gzip 压缩体，跳过');
+    log('i.video 响应仍为 gzip 压缩体，跳过 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
     return finish();
   }
-  if (!hasIvAdType(bytes)) return finish();
+  if (!hasIvAdType(bytes)) {
+    log('i.video 响应无广告 Any，放行 len=' + bytes.length + ' head=' + hexHead(bytes, 8));
+    return finish();
+  }
 
   var newBytes = transformIVideoBytes(bytes);
-  if (!newBytes) return finish();
+  if (!newBytes) {
+    log('i.video 含广告 Any 但未改写（封装/解析未对齐），放行 len=' + bytes.length + ' head=' + hexHead(bytes, 12));
+    return finish();
+  }
   log('i.video 页面广告已清理：' + bytes.length + ' -> ' + newBytes.length + ' 字节');
   return finish({ body: newBytes });
 }
@@ -888,7 +922,15 @@ function handleIVideo(body) {
       url = String($request.url);
     }
     var body = (typeof $response !== 'undefined' && $response) ? $response.body : undefined;
-    if (body === undefined || body === null) return finish();
+    if (body === undefined || body === null) {
+      log('脚本被触发但无 Body：' + url + '（检查 requires_body=true）');
+      return finish();
+    }
+
+    var bodyInfo;
+    if (typeof body === 'string') bodyInfo = 'string(' + body.length + ')';
+    else bodyInfo = ((body.constructor && body.constructor.name) || typeof body) + '(' + (typeof body.byteLength === 'number' ? body.byteLength : body.length) + ')';
+    log('命中 ' + url + ' body=' + bodyInfo);
 
     if (/^https?:\/\/iacc\.qq\.com(\/|$)/i.test(url)) {
       return handleIacc(body);
